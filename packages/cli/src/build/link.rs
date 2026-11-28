@@ -146,7 +146,24 @@ impl BuildRequest {
         // Replay the rustcs for all modified workspace crates. This is not the final tip binary.
         // Note that the final tip might include itself as a lib (lib.rs + main.rs) which gets covered here.
         ctx.profile_phase("Workspace hotpatch replay");
-        let replayed_crates = self.workspace_hotpatch_replay_order(modified_crates)?;
+        let replayed_crates: Vec<String> = self
+            .workspace_hotpatch_replay_order(modified_crates)?
+            .into_iter()
+            .filter(|crate_name| {
+                // A workspace member can sit in the dependency graph without being compiled
+                // for this target (for example `gpui_apple` on Windows). Such a crate has no
+                // captured rustc args, so there is nothing to replay or link for it.
+                let compiled = self
+                    .workspace_hotpatch_replay_args(workspace_rustc_args, crate_name)
+                    .is_some();
+                if !compiled {
+                    tracing::debug!(
+                        "Skipping workspace crate '{crate_name}': not compiled for this target"
+                    );
+                }
+                compiled
+            })
+            .collect();
         tracing::debug!("replaying crates: {replayed_crates:?}");
         for crate_name in &replayed_crates {
             let rustc_args = self
@@ -225,8 +242,12 @@ impl BuildRequest {
             )
             .expect("failed to resolve patch symbols");
 
-            // Currently we're dropping stub.o in the exe dir, but should probably just move to a tempfile?
-            let patch_file = self.main_exe().with_file_name("stub.o");
+            // Keep `stub.o` in the per-session cache so concurrent sessions (and checkouts that
+            // share a target dir) cannot clobber each other's stub.
+            let patch_file = self.session_cache_dir().join("stub.o");
+            if let Some(parent) = patch_file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             std::fs::write(&patch_file, stub_bytes)?;
             object_files.push(patch_file);
 
@@ -266,9 +287,11 @@ impl BuildRequest {
                 .iter()
                 .map(|s| format!("\"{}\"", s.to_string_lossy()))
                 .join(" ");
-            std::fs::write(self.windows_command_file(), cmd_contents)
+            // One file per link: a manual rebuild can overlap with the build it replaced.
+            let cmd_file = self.windows_command_file_for("thin");
+            std::fs::write(&cmd_file, cmd_contents)
                 .context("Failed to write linker command file")?;
-            out_args = vec![format!("@{}", self.windows_command_file().display()).into()];
+            out_args = vec![format!("@{}", cmd_file.display()).into()];
         }
 
         // Add more search paths for the linker
@@ -286,6 +309,7 @@ impl BuildRequest {
         ctx.profile_phase("Patch: Link");
         let res = Command::new(linker)
             .args(out_args)
+            .kill_on_drop(true)
             .env_clear()
             .envs(command_envs)
             .output()
@@ -806,6 +830,34 @@ impl BuildRequest {
         let link_start = SystemTime::now();
         ctx.status_starting_fat_link();
 
+        // The captured link args name the object files of the build that produced them. Cargo
+        // deletes a previous unit's `out` directory when it rebuilds that unit, so a capture that
+        // was not refreshed points at files that are gone. Linking then fails inside the linker
+        // with one line per missing object, which buries the real cause. Check up front and say
+        // what happened.
+        {
+            let missing: Vec<&str> = set
+                .link_args
+                .iter()
+                .filter(|arg| arg.ends_with(".o"))
+                .filter(|arg| !Path::new(arg.as_str()).exists())
+                .map(|arg| arg.as_str())
+                .collect();
+            if !missing.is_empty() {
+                let sample = missing
+                    .iter()
+                    .take(3)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("
+  ");
+                bail!("Captured link args reference {} object file(s) that no longer exist, so this capture is stale.
+  {}
+
+This usually means the previous build was replaced while it was still writing. Press `r` again (or restart `dx serve`) to rebuild from a clean capture.", missing.len(), sample);
+            }
+        }
+
         // Filter out the rlib files from the arguments
         let rlibs = set
             .link_args
@@ -843,10 +895,27 @@ impl BuildRequest {
         .take(8)
         .collect::<String>();
 
-        // Check if we already have a cached object file
+        // Check if we already have a cached object file.
+        //
+        // A zero-byte or truncated archive is treated as missing: the previous build can be
+        // interrupted between creating the file and writing the archive into it, and reusing
+        // that file makes the linker fail with "unknown file type". Regenerating is cheap
+        // compared to a broken fat link.
         let out_ar_path = exe.with_file_name(format!("libdeps-{hash_id}.a",));
         let out_rlibs_list = exe.with_file_name(format!("rlibs-{hash_id}.txt"));
-        let mut archive_has_contents = out_ar_path.exists();
+        let cached_archive_len = std::fs::metadata(&out_ar_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        // An `ar` archive is at minimum the 8-byte `!<arch>\n` global header.
+        let mut archive_has_contents = cached_archive_len > 8;
+        if cached_archive_len > 0 && !archive_has_contents {
+            tracing::debug!(
+                "Discarding truncated fat archive {:?} ({} bytes)",
+                out_ar_path,
+                cached_archive_len
+            );
+            _ = std::fs::remove_file(&out_ar_path);
+        }
 
         // Use the rlibs list if it exists
         let mut compiler_rlibs = std::fs::read_to_string(&out_rlibs_list)
@@ -868,12 +937,19 @@ impl BuildRequest {
             let mut bytes = vec![];
             let mut out_ar = ar::Builder::new(&mut bytes);
             for rlib in &rlibs {
-                // Skip compiler rlibs since they're missing bitcode
+                // Skip compiler rlibs (std, sysroot) since they are missing bitcode.
                 //
                 // https://github.com/rust-lang/rust/issues/94232#issuecomment-1048342201
                 //
-                // if the rlib is not in the target directory, we skip it.
-                if !rlib.starts_with(self.workspace_dir()) {
+                // "In the target directory" means Cargo's build output, not the workspace
+                // source root. Those differ whenever `--target-dir` (or CARGO_TARGET_DIR) points
+                // elsewhere, which is how `rune-dev` builds: sources live in the app directory
+                // while every rlib lands in `~/.cache/rune-dev/build-<hash>/...`. Comparing
+                // against `workspace_dir()` made *every* rlib look like a compiler rlib, so the
+                // fat archive ended up with zero objects.
+                let in_target_dir =
+                    Self::rlib_is_in_target_dir(rlib, &self.target_dir, &self.workspace_dir());
+                if !in_target_dir {
                     compiler_rlibs.push(rlib.clone());
                     tracing::trace!("Skipping rlib: {:?}", rlib);
                     continue;
@@ -922,8 +998,46 @@ impl BuildRequest {
             }
 
             let bytes = out_ar.into_inner().context("Failed to finalize archive")?;
-            std::fs::write(&out_ar_path, bytes).context("Failed to write archive")?;
-            tracing::debug!("Wrote fat archive to {:?}", out_ar_path);
+
+            // `ar::Builder` always emits the 8-byte global header, so anything at or below that
+            // means no object file made it in. That is not an error: it means there is nothing
+            // worth putting in a fat archive, so we fall back to linking the original rlibs.
+            //
+            // Never write such an archive to disk. `archive_has_contents` drives the cached
+            // "is this fat archive usable" decision, and a header-only file on disk used to be
+            // treated as a valid cache entry, then handed to the linker, which failed with
+            // `libdeps-*.a: unknown file type`. Keeping the flag false and leaving no file
+            // behind makes the next run regenerate it instead of trusting an empty shell.
+            if bytes.len() <= 8 {
+                tracing::debug!(
+                    "No objects for the fat archive of '{}' ({} captured rlibs); \
+                     linking the original rlibs instead",
+                    self.tip_crate_name(),
+                    rlibs.len(),
+                );
+                // A leftover empty file from an interrupted run must not survive either.
+                _ = std::fs::remove_file(&out_ar_path);
+                _ = std::fs::remove_file(&out_rlibs_list);
+                // Leave `archive_has_contents` false: the code below then skips the
+                // whole-archive rewrite and the original rlib list links as usual.
+                compiler_rlibs.clear();
+            } else {
+                std::fs::write(&out_ar_path, bytes).context("Failed to write archive")?;
+                tracing::debug!("Wrote fat archive to {:?}", out_ar_path);
+
+                // Keep the rlibs list in sync with the archive we just wrote. Both files form
+                // one cache entry; if the archive was regenerated the list must be rewritten
+                // too, or a later run can pair a fresh archive with a stale (or truncated) list.
+                std::fs::write(
+                    &out_rlibs_list,
+                    compiler_rlibs
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+                .context("Failed to write rlibs list")?;
+            }
 
             // Run the ranlib command to index the archive. This slows down this process a bit,
             // but is necessary for some linkers to work properly.
@@ -1058,18 +1172,19 @@ impl BuildRequest {
         let linker = self.select_linker()?;
 
         tracing::trace!("Fat linking with args: {:?} {:#?}", linker, args);
-        tracing::trace!("Fat linking with env:");
-        for e in rustc_args.envs.iter() {
-            tracing::trace!("  {}={}", e.0, e.1);
-        }
+        // Names only: this runs at trace level, and the values carry whatever secrets the
+        // developer's shell exported (API keys, tokens). A name tells the same story.
+        tracing::trace!("Fat linking with env: {}", names_only(&rustc_args.envs));
 
         // Handle windows command files
         let mut out_args = args.clone();
         if cfg!(windows) {
             let cmd_contents: String = out_args.iter().map(|f| format!("\"{f}\"")).join(" ");
-            std::fs::write(self.windows_command_file(), cmd_contents)
+            // One file per link: a manual rebuild can overlap with the build it replaced.
+            let cmd_file = self.windows_command_file_for("fat");
+            std::fs::write(&cmd_file, cmd_contents)
                 .context("Failed to write linker command file")?;
-            out_args = vec![format!("@{}", self.windows_command_file().display())];
+            out_args = vec![format!("@{}", cmd_file.display())];
         }
 
         // Add more search paths for the linker
@@ -1083,6 +1198,7 @@ impl BuildRequest {
         // Run the linker directly!
         let res = Command::new(linker)
             .args(out_args)
+            .kill_on_drop(true)
             .env_clear()
             .envs(command_envs)
             .output()
@@ -1348,6 +1464,37 @@ impl BuildRequest {
         })
     }
 
+    /// Whether `rlib` is a Cargo build artifact rather than a compiler/sysroot rlib.
+    ///
+    /// Compiler rlibs (`std`, `core`, …) must stay out of the fat archive because they lack
+    /// bitcode, so they are recognised by *not* living under Cargo's output directory. That
+    /// directory is `target_dir`, which honours `CARGO_TARGET_DIR` / `--target-dir`; the
+    /// `<workspace>/target` fallback covers the default layout.
+    ///
+    /// Paths are compared as given first, then again after canonicalization: a symlinked or
+    /// differently-cased target dir (both common on Windows and macOS) would otherwise make
+    /// every cargo-built rlib look like a sysroot rlib.
+    fn rlib_is_in_target_dir(rlib: &Path, target_dir: &Path, workspace_dir: &Path) -> bool {
+        if rlib.starts_with(target_dir) || rlib.starts_with(workspace_dir.join("target")) {
+            return true;
+        }
+
+        let Ok(rlib) = dunce::canonicalize(rlib) else {
+            return false;
+        };
+        rlib.starts_with(target_dir)
+            || dunce::canonicalize(target_dir).is_ok_and(|dir| rlib.starts_with(dir))
+            || dunce::canonicalize(workspace_dir.join("target"))
+                .is_ok_and(|dir| rlib.starts_with(dir))
+    }
+
+    /// A folder name unique to this workspace, used for dx's intermediate files when the target
+    /// dir lives outside the workspace (a target dir shared between projects or git worktrees).
+    /// `None` for the default `<workspace>/target` layout.
+    pub(crate) fn shared_target_scope(&self) -> Option<String> {
+        shared_target_scope(&self.target_dir, &self.workspace_dir())
+    }
+
     fn rustc_wrapper_capture_mode(&self, build_mode: &BuildMode) -> &'static str {
         match build_mode {
             BuildMode::Fat => "fat",
@@ -1406,4 +1553,137 @@ impl BuildRequest {
             &scope_hash[..16]
         ))
     }
+}
+
+/// The per-workspace folder name used for dx's own files when `target_dir` lives outside of
+/// `workspace_root`: `<workspace folder name>-<first 8 hex of sha256(workspace path)>`.
+///
+/// Without this, two checkouts that share one `target/` (a project plus a git worktree, or
+/// several apps pointed at the same `CARGO_TARGET_DIR` — which is exactly how `rune-dev` builds)
+/// would overwrite each other's `stub.o`, captured rustc args and intermediate build dirs.
+///
+/// Returns `None` for the default layout, so ordinary projects keep their current paths.
+pub(crate) fn shared_target_scope(target_dir: &Path, workspace_root: &Path) -> Option<String> {
+    // The target dir may not exist yet, so resolve its nearest existing ancestor instead.
+    let resolve = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        for ancestor in path.ancestors() {
+            if let Ok(resolved) = dunce::canonicalize(ancestor) {
+                return resolved.join(path.strip_prefix(ancestor).unwrap_or(Path::new("")));
+            }
+        }
+        path
+    };
+
+    let workspace_root = resolve(workspace_root);
+    if resolve(target_dir).starts_with(&workspace_root) {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_root.to_string_lossy().as_bytes());
+    let hash = format!("{:x}", hasher.finalize());
+    let name = workspace_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(format!("{name}-{}", &hash[..8]))
+}
+
+#[cfg(test)]
+mod rlib_classification_tests {
+    use super::BuildRequest;
+    use std::path::Path;
+
+    /// `rune-dev` builds with `CARGO_TARGET_DIR` pointing at a cache directory far away from the
+    /// sources. Every rlib then lives outside the workspace root, and classifying by
+    /// `workspace_dir()` dropped all of them, producing a fat archive with zero objects.
+    #[test]
+    fn rlibs_under_a_custom_target_dir_are_build_artifacts() {
+        let target = Path::new("/cache/rune-dev/build-0db0d28d6c82");
+        let workspace = Path::new("/src/rune-external-hot-demo");
+
+        assert!(BuildRequest::rlib_is_in_target_dir(
+            Path::new(
+                "/cache/rune-dev/build-0db0d28d6c82/x86_64-pc-windows-msvc/rune-hot/deps/libaccesskit_consumer-27f3.rlib"
+            ),
+            target,
+            workspace
+        ));
+    }
+
+    /// The default layout still works: `<workspace>/target/...`.
+    #[test]
+    fn rlibs_under_the_default_target_dir_are_build_artifacts() {
+        let target = Path::new("/src/app/target");
+        let workspace = Path::new("/src/app");
+
+        assert!(BuildRequest::rlib_is_in_target_dir(
+            Path::new("/src/app/target/x86_64-pc-windows-msvc/debug/deps/libfoo-1a2b.rlib"),
+            target,
+            workspace
+        ));
+    }
+
+    /// Compiler rlibs from the toolchain sysroot are NOT build artifacts and must be skipped,
+    /// otherwise they end up in the fat archive without bitcode.
+    #[test]
+    fn sysroot_rlibs_are_not_build_artifacts() {
+        let target = Path::new("/cache/rune-dev/build-0db0d28d6c82");
+        let workspace = Path::new("/src/rune-external-hot-demo");
+
+        assert!(!BuildRequest::rlib_is_in_target_dir(
+            Path::new(
+                "/rustup/toolchains/1.99.1-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-3854312d46c17a37.rlib"
+            ),
+            target,
+            workspace
+        ));
+    }
+}
+
+#[cfg(test)]
+mod shared_target_scope_tests {
+    use super::shared_target_scope;
+
+    /// The default `<workspace>/target` layout must keep its old paths, whether or not the
+    /// target dir already exists.
+    #[test]
+    fn default_layout_is_unscoped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        assert_eq!(shared_target_scope(&app.join("target"), &app), None);
+        std::fs::create_dir_all(app.join("target")).unwrap();
+        assert_eq!(shared_target_scope(&app.join("target"), &app), None);
+    }
+
+    /// Checkouts that share one target dir get distinct, stable scopes; otherwise their
+    /// `stub.o` and captured rustc args would overwrite each other.
+    #[test]
+    fn shared_target_dir_gets_a_per_workspace_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("app");
+        let worktree = tmp.path().join("wt").join("app");
+        let shared = tmp.path().join("shared-target");
+        for dir in [&main, &worktree, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let a = shared_target_scope(&shared, &main).unwrap();
+        let b = shared_target_scope(&shared, &worktree).unwrap();
+        assert!(a.starts_with("app-"), "got {a}");
+        assert!(b.starts_with("app-"), "got {b}");
+        assert_ne!(a, b);
+        // Stable across calls so the cache is reused.
+        assert_eq!(shared_target_scope(&shared, &main).unwrap(), a);
+    }
+}
+
+/// Renders environment variable names without their values, for trace output.
+fn names_only(envs: &[(String, String)]) -> String {
+    let mut names: Vec<&str> = envs.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names.join(", ")
 }
