@@ -14,6 +14,11 @@ use tokio::process::Command;
 
 pub struct Workspace {
     pub(crate) krates: Krates,
+    /// Cargo's target dir, as reported by `cargo metadata` (honours `CARGO_TARGET_DIR`).
+    pub(crate) target_dir: PathBuf,
+    /// Where cargo keeps intermediate artifacts (fingerprints, deps). This is the target dir
+    /// unless `build.build-dir` is configured.
+    pub(crate) build_dir: PathBuf,
     pub(crate) settings: CliSettings,
     pub(crate) wasm_opt: Option<PathBuf>,
     pub(crate) sysroot: PathBuf,
@@ -46,9 +51,54 @@ impl Workspace {
             let mut cmd = Cmd::new();
             cmd.lock_opts(lock_options);
 
+            // Cargo's resolved directories. `build.build-dir` can move intermediate artifacts
+            // (fingerprints, deps) away from the target dir, and krates' metadata omits it, so
+            // ask cargo directly. Failure here is not fatal: fall back to the target dir.
+            let (target_dir, build_dir) = {
+                let mut metadata_cmd = cargo_metadata::MetadataCommand::new();
+                let mut flags = Vec::new();
+                if lock_options.frozen {
+                    flags.push("--frozen".to_string());
+                }
+                if lock_options.locked {
+                    flags.push("--locked".to_string());
+                }
+                if lock_options.offline {
+                    flags.push("--offline".to_string());
+                }
+                metadata_cmd.other_options(flags);
+
+                match metadata_cmd.exec() {
+                    Ok(metadata) => {
+                        let target = metadata.target_directory.as_std_path().to_path_buf();
+                        let build = metadata
+                            .build_directory
+                            .as_ref()
+                            .unwrap_or(&metadata.target_directory)
+                            .as_std_path()
+                            .to_path_buf();
+                        (target, build)
+                    }
+                    Err(_) => (PathBuf::new(), PathBuf::new()),
+                }
+            };
+
             let mut builder = krates::Builder::new();
             builder.workspace(true);
             let res = builder.build(cmd, |_| {})?;
+
+            // A failed metadata probe leaves these empty; fall back to the conventional layout.
+            let workspace_root = res.workspace_root().as_std_path().to_path_buf();
+            let target_dir = if target_dir.as_os_str().is_empty() {
+                workspace_root.join("target")
+            } else {
+                target_dir
+            };
+            let build_dir = if build_dir.as_os_str().is_empty() {
+                target_dir.clone()
+            } else {
+                build_dir
+            };
 
             if !lock_options.offline {
                 if let Ok(res) = std::env::var("SIMULATE_SLOW_NETWORK") {
@@ -56,7 +106,7 @@ impl Workspace {
                 }
             }
 
-            Ok(res) as Result<Krates, krates::Error>
+            Ok((res, target_dir, build_dir)) as Result<(Krates, PathBuf, PathBuf), krates::Error>
         });
 
         let spin_future = async move {
@@ -73,7 +123,7 @@ impl Workspace {
             }
         };
 
-        let krates = tokio::select! {
+        let (krates, target_dir, build_dir) = tokio::select! {
             f = krates_future => {
                 let res = f?;
                 if let Err(krates::Error::Metadata(e)) = res {
@@ -105,6 +155,8 @@ impl Workspace {
 
         let workspace = Arc::new(Self {
             krates,
+            target_dir,
+            build_dir,
             settings,
             wasm_opt,
             sysroot: sysroot.trim().into(),
