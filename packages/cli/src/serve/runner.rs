@@ -1094,6 +1094,9 @@ impl AppServer {
             }
         }
 
+        // The list is built per dependency, so the same directory can appear many times.
+        // Sort first so `dedup` removes every duplicate instead of only adjacent ones.
+        watched_paths.sort();
         watched_paths.dedup();
 
         watched_paths
@@ -1111,34 +1114,98 @@ impl AppServer {
     /// - the Dioxus.toml file - this is so we can hotreload the project if the user changes the Dioxus config
     fn local_dependencies(&self, crate_package: NodeId) -> Vec<PathBuf> {
         let mut paths = vec![];
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
 
-        for (dependency, _edge) in self.workspace.krates.get_deps(crate_package) {
-            let krate = match dependency {
-                krates::Node::Krate { krate, .. } => krate,
-                krates::Node::Feature { krate_index, .. } => {
-                    &self.workspace.krates[krate_index.index()]
+        visited.insert(crate_package);
+        queue.push_back(crate_package);
+
+        while let Some(node) = queue.pop_front() {
+            for (dependency, _edge) in self.workspace.krates.get_deps(node) {
+                let (krate, dep_nid) = match dependency {
+                    krates::Node::Krate { id, krate, .. } => {
+                        let Some(nid) = self.workspace.krates.nid_for_kid(id) else {
+                            continue;
+                        };
+                        (krate, nid)
+                    }
+                    krates::Node::Feature { krate_index, .. } => {
+                        (&self.workspace.krates[krate_index.index()], *krate_index)
+                    }
+                };
+
+                if !visited.insert(dep_nid) {
+                    continue;
                 }
-            };
 
-            if krate
-                .manifest_path
-                .components()
-                .any(|c| c.as_str() == ".cargo")
-            {
-                continue;
+                // Never watch or descend into Cargo's registry/git caches or `target/`.
+                // Those trees are huge, never edited by hand, and watching them recursively
+                // is what makes `dx serve` take minutes to start on Windows.
+                if self.is_ignored_dependency_path(krate.manifest_path.as_std_path()) {
+                    continue;
+                }
+
+                paths.push(krate.manifest_path.clone().into_std_path_buf());
+
+                // Keep walking: a local path dependency can itself pull in workspace crates.
+                queue.push_back(dep_nid);
             }
-
-            paths.push(
-                krate
-                    .manifest_path
-                    .parent()
-                    .unwrap()
-                    .to_path_buf()
-                    .into_std_path_buf(),
-            );
         }
 
         paths
+    }
+
+    /// Whether `path` sits inside Cargo's registry/git caches or inside `target/`.
+    ///
+    /// The boundary is detected by path rather than by looking for a `.cargo` component:
+    /// registries that rewrite paths (sccache, vendored or relocated caches) can place a
+    /// *local* crate under a `.cargo` directory, so that check silently drops real sources.
+    fn is_ignored_dependency_path(&self, path: &Path) -> bool {
+        Self::is_cache_or_target_path(path, &self.client().build.target_dir, Self::cargo_home())
+    }
+
+    /// Path-only form of the cache check, so it can be tested without a live `AppServer`.
+    fn is_cache_or_target_path(
+        path: &Path,
+        target_dir: &Path,
+        cargo_home: Option<std::path::PathBuf>,
+    ) -> bool {
+        // Build output, which can also hold path-dependency copies.
+        if path.starts_with(target_dir) {
+            return true;
+        }
+
+        // Cargo's own caches: `$CARGO_HOME/registry` and `$CARGO_HOME/git`. Resolve them the
+        // same way Cargo does (CARGO_HOME, else `$HOME/.cargo` / `%USERPROFILE%\.cargo`) so a
+        // relocated Cargo home is still recognised.
+        if let Some(cargo_home) = cargo_home {
+            if path.starts_with(cargo_home.join("registry"))
+                || path.starts_with(cargo_home.join("git"))
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Best-effort `$CARGO_HOME`, falling back to `$HOME/.cargo` / `%USERPROFILE%\.cargo`,
+    /// matching Cargo's own lookup order.
+    fn cargo_home() -> Option<std::path::PathBuf> {
+        if let Ok(home) = std::env::var("CARGO_HOME") {
+            if !home.is_empty() {
+                return Some(std::path::PathBuf::from(home));
+            }
+        }
+
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()?;
+        if home.is_empty() {
+            return None;
+        }
+
+        Some(std::path::PathBuf::from(home).join(".cargo"))
     }
 
     // todo: we need to make sure we merge this for all the running packages
@@ -1480,5 +1547,80 @@ fn format_duration_ms(d: Duration) -> String {
     } else {
         let secs = total_ms as f64 / 1000.0;
         format!("{secs:.2}s")
+    }
+}
+
+#[cfg(test)]
+mod watch_path_tests {
+    use super::AppServer;
+    use std::path::{Path, PathBuf};
+
+    fn cargo_home() -> Option<PathBuf> {
+        Some(PathBuf::from(r"D:\cargo-home"))
+    }
+
+    /// Registry/git caches and `target/` must never be watched: recursive watching them is what
+    /// makes `dx serve` take minutes to start on Windows.
+    #[test]
+    fn skips_cargo_caches_and_target_dir() {
+        let target = Path::new(r"D:\app\target");
+
+        assert!(AppServer::is_cache_or_target_path(
+            Path::new(r"D:\cargo-home\registry\src\index.crates.io-1234\serde-1.0.0"),
+            target,
+            cargo_home()
+        ));
+        assert!(AppServer::is_cache_or_target_path(
+            Path::new(r"D:\cargo-home\git\checkouts\foo-1a2b3c\abcd1234"),
+            target,
+            cargo_home()
+        ));
+        assert!(AppServer::is_cache_or_target_path(
+            Path::new(r"D:\app\target\debug\build\foo"),
+            target,
+            cargo_home()
+        ));
+    }
+
+    /// A local path dependency outside the workspace must be
+    /// watched, otherwise edits to it never trigger a rebuild. It must not be mistaken for a
+    /// cache just because its path contains a `.cargo` component.
+    #[test]
+    fn keeps_local_path_dependencies_outside_the_workspace() {
+        let target = Path::new("/src/app/target");
+
+        assert!(!AppServer::is_cache_or_target_path(
+            Path::new("/src/rune/crates/rune"),
+            target,
+            cargo_home()
+        ));
+        assert!(!AppServer::is_cache_or_target_path(
+            Path::new("/src/rune-external-hot-demo"),
+            target,
+            cargo_home()
+        ));
+        // A vendored crate living under a `.cargo` dir is still local source, not a cache.
+        assert!(!AppServer::is_cache_or_target_path(
+            Path::new("/src/vendor/.cargo/patched-crate"),
+            target,
+            cargo_home()
+        ));
+    }
+
+    /// Without a resolvable CARGO_HOME only `target/` is excluded.
+    #[test]
+    fn works_without_a_cargo_home() {
+        let target = Path::new(r"D:\app\target");
+
+        assert!(AppServer::is_cache_or_target_path(
+            Path::new(r"D:\app\target\debug"),
+            target,
+            None
+        ));
+        assert!(!AppServer::is_cache_or_target_path(
+            Path::new(r"D:\cargo-home\registry\src\foo"),
+            target,
+            None
+        ));
     }
 }
