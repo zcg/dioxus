@@ -259,6 +259,9 @@ pub(crate) struct BuildRequest {
     pub(crate) extra_rustc_args: Vec<String>,
     pub(crate) all_features: bool,
     pub(crate) target_dir: PathBuf,
+    /// Where cargo keeps intermediate artifacts (fingerprints, deps). Equals `target_dir`
+    /// unless `build.build-dir` is configured.
+    pub(crate) build_dir: PathBuf,
     pub(crate) skip_assets: bool,
     pub(crate) wasm_split: bool,
     pub(crate) debug_symbols: bool,
@@ -745,6 +748,16 @@ impl BuildRequest {
         let mut custom_linker = cargo_config.linker(triple.to_string()).ok().flatten();
         let mut rustflags = cargo_config2::Flags::default();
 
+        // Remove "rust-lld" as a custom linker on Windows, since that is already the linker we
+        // default to. `rust-lld.exe` needs a `-flavor link` argument to act as lld-link, which we
+        // don't pass; leaving it as the custom linker fails with "lld is a generic driver".
+        // See https://github.com/DioxusLabs/dioxus/issues/4694 and PR #5242.
+        if let Some(linker) = custom_linker.as_ref() {
+            if (linker == "rust-lld" || linker == "rust-lld.exe") && cfg!(windows) {
+                custom_linker = None;
+            }
+        }
+
         // Make sure to take into account the RUSTFLAGS env var and the CARGO_TARGET_<triple>_RUSTFLAGS
         for env in [
             "RUSTFLAGS".to_string(),
@@ -832,11 +845,10 @@ impl BuildRequest {
             );
         }
 
-        let target_dir = std::env::var("CARGO_TARGET_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| cargo_config.build.target_dir.clone())
-            .unwrap_or_else(|| workspace.workspace_root().join("target"));
+        // Use cargo's own resolved target dir (from `cargo metadata`) instead of re-deriving it
+        // from env vars and `.cargo/config.toml`. Re-deriving missed cases: a relative
+        // `target-dir`, `build.build-dir`, and config layering that cargo resolves but we don't.
+        let target_dir = workspace.target_dir.clone();
 
         // If the user provided a profile and wasm_split is enabled, we should check that LTO=true and debug=true
         if args.wasm_split {
@@ -884,6 +896,7 @@ impl BuildRequest {
             profile,
             triple,
             device_name: device,
+            build_dir: workspace.build_dir.clone(),
             workspace,
             config,
             target_dir,
@@ -1031,10 +1044,16 @@ impl BuildRequest {
         };
 
         // Spawn the `cargo rustc` or `rustc` command
+        //
+        // `kill_on_drop` matters: `start_rebuild` aborts this future when the user presses `r`,
+        // and without it cargo keeps running, still writing `link_args.json` and
+        // `windows_command.txt` while the next build writes the same files. The linker then reads
+        // a half-written response file and reports truncated object paths.
         let mut child = self
             .cargo_build_command(&ctx.mode)?
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .context("Failed to spawn cargo build")?;
 
@@ -1149,7 +1168,7 @@ impl BuildRequest {
         self.print_linker_warnings(&output_location);
 
         // Load the captured rustc args from the rustc_workspace_wrapper
-        let workspace_rustc_args = self.load_rustc_argset()?;
+        let workspace_rustc_args = self.load_rustc_argset(&ctx.mode)?;
 
         // Ensure the final exe exists - throw if it doesn't
         let exe = output_location.context("Cargo build failed - no output location. Toggle tracing mode (press `t`) for more information.")?;
@@ -1224,43 +1243,96 @@ impl BuildRequest {
             .context("Failed to create rustc wrapper args scope dir");
 
         // Only remove args in fat mode
-        if !matches!(ctx.mode, BuildMode::Fat) {
+        //
+        // `Base` builds need the same treatment: they also link through dx (see `use_dx_linker`),
+        // so the tip crate must be relinked or the linker interception never runs and no rustc
+        // args are captured for the replay. Skipping it here made `dx serve --hot-patch` fail
+        // with "Missing rustc capture" whenever the fat step ran as `Base { run: false }`.
+        if !matches!(ctx.mode, BuildMode::Fat | BuildMode::Base { .. }) {
             return Ok(());
         }
 
-        // Always bust the tip crate.
+        // Always bust the tip crate. Use the *package* name: it can differ from the bin target
+        // name (`package "browser"` with `[[bin]] name = "blitz"`), and fingerprints are keyed by
+        // package.
         let mut bust = HashSet::new();
-        bust.insert(self.package().name.clone());
+        bust.insert(self.tip_package_name());
 
         // Walk workspace deps of the tip crate. If we're missing cached args for any of
         // them, bust their fingerprint so the wrapper re-captures during this fat build.
         // Use the raw path (not canonicalized) since the scope dir may not exist yet.
-        let scope_dir = self
-            .rustc_wrapper_args_dir()
-            .join(self.rustc_wrapper_scope_dir_name(&BuildMode::Fat)?);
+        let scope_dir = self.rustc_wrapper_args_scope_dir(&ctx.mode)?;
 
         for dep_name in self.workspace_crate_dep_names() {
             if !scope_dir.join(format!("{dep_name}.lib.json")).exists() {
+                // Cargo's fingerprint directories use the package name as published
+                // (`my-dep`), while workspace crate names are normalized to `my_dep`.
+                bust.insert(dep_name.replace('_', "-"));
                 bust.insert(dep_name);
             }
         }
 
-        let fingerprint_dir = self.cargo_fingerprint_dir();
+        // Fingerprints live in cargo's *build* dir, which is the target dir unless
+        // `build.build-dir` is configured.
+        let profile_dir = self
+            .build_dir
+            .join(self.triple.to_string())
+            .join(&self.profile);
+        Self::remove_cargo_fingerprints(&profile_dir, &bust);
+
+        Ok(())
+    }
+
+    /// Remove Cargo fingerprints recorded for `bust` packages.
+    ///
+    /// Cargo has two on-disk layouts for these, and both must be cleared or the tip crate
+    /// stays "fresh" and cargo skips its final link. When that happens the linker never
+    /// runs through dx, `link_args.json` stays empty, and the fat build fails with
+    /// "Missing linker args for fat link ... linker interception".
+    ///
+    /// - legacy: `target/<triple>/<profile>/.fingerprint/<package>-<hash>`
+    /// - newer:  `target/<triple>/<profile>/build/<package>/<hash>/fingerprint`
+    ///
+    /// In the newer layout a unit with a sibling `run` directory is a build-script
+    /// execution unit; those are preserved so build scripts are not re-run.
+    fn remove_cargo_fingerprints(profile_dir: &Path, bust: &HashSet<String>) {
+        let fingerprint_dir = profile_dir.join(".fingerprint");
         for entry in std::fs::read_dir(&fingerprint_dir)
             .into_iter()
             .flatten()
             .flatten()
         {
             if let Some(fname) = entry.file_name().to_str() {
-                if let Some((name, _)) = fname.rsplit_once('-') {
-                    if bust.contains(name) {
-                        _ = std::fs::remove_dir_all(entry.path());
-                    }
+                // Directory names are `<package>-<hash>`. The package name may itself contain
+                // hyphens (`my-dep-1a2b3c`), so peel the trailing hash segment instead of
+                // splitting on the first hyphen.
+                let package = fname.rsplit_once('-').map(|(name, _hash)| name);
+                let matched = package.is_some_and(|name| {
+                    bust.contains(name) || bust.contains(&name.replace('-', "_"))
+                });
+                if matched {
+                    _ = std::fs::remove_dir_all(entry.path());
                 }
             }
         }
 
-        Ok(())
+        let build_dir = profile_dir.join("build");
+        for pkg in bust {
+            // The build-dir layout uses the package name as published, which can differ
+            // from the normalized (underscore) crate name in `bust`.
+            for dir_name in [pkg.as_str(), &pkg.replace('-', "_")] {
+                let pkg_dir = build_dir.join(dir_name);
+                for unit in std::fs::read_dir(&pkg_dir).into_iter().flatten().flatten() {
+                    let unit_path = unit.path();
+                    // A unit with a sibling `run` directory is a build-script execution
+                    // unit; keep it so build scripts are not re-run.
+                    if !unit_path.join("run").exists() {
+                        let fp = unit_path.join("fingerprint");
+                        _ = std::fs::remove_dir_all(fp);
+                    }
+                }
+            }
+        }
     }
 
     /// Take the output of rustc and make it into the main exe of the bundle
@@ -1634,11 +1706,9 @@ impl BuildRequest {
                 // Set the folder where dx will write its captured rustc args for replay.
                 // Use the scoped directory so different build configurations (triples,
                 // profiles, etc.) don't collide.
-                cmd.env(
-                    DX_RUSTC_WRAPPER_ENV_VAR,
-                    dunce::canonicalize(self.rustc_wrapper_args_scope_dir(build_mode)?)
-                        .context("Failed to canonicalize rustc wrapper args dir")?,
-                );
+                let scope_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(build_mode)?)
+                    .context("Failed to canonicalize rustc wrapper args dir")?;
+                cmd.env(DX_RUSTC_WRAPPER_ENV_VAR, scope_dir);
 
                 // And then set the wrapper itself as dx. This will ensure both that dx captures the
                 // rustc args and the output hashes will not conflict with non-dx tools (cargo includes
@@ -1743,7 +1813,10 @@ impl BuildRequest {
         // Note: We don't intercept Darwin Base builds since Swift plugins are compiled as dynamic
         // frameworks that load at runtime, not linked statically into the binary.
         let use_dx_linker = self.custom_linker.is_some()
-            || matches!(build_mode, BuildMode::Thin { .. } | BuildMode::Fat);
+            || matches!(
+                build_mode,
+                BuildMode::Thin { .. } | BuildMode::Fat | BuildMode::Base { .. }
+            );
 
         if use_dx_linker {
             cargo_args.push(format!(
@@ -1792,7 +1865,10 @@ impl BuildRequest {
         // We need save-temps and no-dead-strip in both cases though. When we run `cargo rustc` with
         // these args, they will be captured and re-ran for the fast compiles in the future, so whatever
         // we set here will be set for all future hot patches too.
-        if matches!(build_mode, BuildMode::Thin { .. } | BuildMode::Fat) {
+        if matches!(
+            build_mode,
+            BuildMode::Thin { .. } | BuildMode::Fat | BuildMode::Base { .. }
+        ) {
             // rustc gives us some portable flags required:
             // - link-dead-code: prevents rust from passing -dead_strip to the linker since that's the default.
             // - save-temps=true: keeps the incremental object files around, which we need for manually linking.
@@ -1914,7 +1990,10 @@ impl BuildRequest {
         // Note: We don't intercept Darwin Base builds since Swift plugins are compiled as dynamic
         // frameworks that load at runtime, not linked statically into the binary.
         let use_dx_linker = self.custom_linker.is_some()
-            || matches!(build_mode, BuildMode::Thin { .. } | BuildMode::Fat);
+            || matches!(
+                build_mode,
+                BuildMode::Thin { .. } | BuildMode::Fat | BuildMode::Base { .. }
+            );
 
         if use_dx_linker {
             // For Android, we pass the actual linker so cargo can still link normally.
@@ -2403,7 +2482,12 @@ impl BuildRequest {
     /// Each workspace crate compiled through the wrapper has its own JSON file:
     /// - "{crate_name}.lib.json" (key: "{crate_name}.lib") for lib targets and
     /// - "{crate_name}.bin.json" (key: "{crate_name}.bin") for bin targets.
-    fn load_rustc_argset(&self) -> Result<WorkspaceRustcArgs> {
+    ///
+    /// A `Thin` (hotpatch) build has no captures of its own: `bust_fingerprint` returns before
+    /// creating its scope directory, and the rustc wrapper only runs for `Fat`/`Base` builds. It
+    /// therefore reads the `Fat` capture -- the full build whose args the thin replay
+    /// reproduces. `Fat` and `Base` read the scope they wrote themselves.
+    fn load_rustc_argset(&self, build_mode: &BuildMode) -> Result<WorkspaceRustcArgs> {
         let link_args = std::fs::read_to_string(self.link_args_file())
             .context("Failed to read link args from file")?
             .lines()
@@ -2412,9 +2496,16 @@ impl BuildRequest {
 
         let mut workspace_rustc_args = WorkspaceRustcArgs::new(link_args);
 
-        // Always read from the fat build's scope dir — the rustc wrapper only captures
-        // args during fat/base builds, not thin builds.
-        let args_dir = self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?;
+        // The wrapper only writes during fat/base builds, so a thin (hotpatch) build has no
+        // scope of its own to read -- the scope hash includes `capture_mode`, which differs
+        // between fat and thin. Thin builds therefore replay the fat capture; other modes read
+        // their own, which is what the wrapper wrote for them.
+        let capture_mode = match build_mode {
+            BuildMode::Thin { .. } => BuildMode::Fat,
+            other => other.clone(),
+        };
+        let args_dir = self.rustc_wrapper_args_scope_dir(&capture_mode)?;
+
         if let Ok(entries) = std::fs::read_dir(&args_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -2566,8 +2657,18 @@ impl BuildRequest {
         self.session_cache_dir.join(self.bundle.to_string())
     }
 
+    /// dx's own directory inside the target dir: `<target>/dx`, scoped per workspace when the
+    /// target dir is shared with other checkouts.
+    pub(crate) fn dx_dir(&self) -> PathBuf {
+        let mut dir = self.target_dir.join("dx");
+        if let Some(scope) = self.shared_target_scope() {
+            dir.push(scope);
+        }
+        dir
+    }
+
     pub(crate) fn rustc_wrapper_args_dir(&self) -> PathBuf {
-        self.target_dir.join("dx").join(".captured-args")
+        self.dx_dir().join(".captured-args")
     }
 
     pub(crate) fn rustc_wrapper_args_scope_dir(&self, build_mode: &BuildMode) -> Result<PathBuf> {
@@ -2609,6 +2710,18 @@ impl BuildRequest {
         self.session_cache_dir().join("windows_command.txt")
     }
 
+    /// A response file unique to one link invocation.
+    ///
+    /// The fixed [`Self::windows_command_file`] is shared by every build in a session. A manual
+    /// rebuild (`r`) aborts the running task and starts a new one, but the old cargo/linker child
+    /// can still be alive for a moment; when both write the same response file the linker reads a
+    /// half-written one and reports truncated object paths that look like
+    /// `rune_play.073lsrcufvrust-lld: error: ...`.
+    pub(crate) fn windows_command_file_for(&self, tag: &str) -> PathBuf {
+        self.session_cache_dir()
+            .join(format!("windows_command-{tag}.txt"))
+    }
+
     /// Get the outdir specified by the Dioxus.toml, relative to the crate directory.
     /// We don't support workspaces yet since that would cause a collision of bundles per project.
     pub(crate) fn crate_out_dir(&self) -> Option<PathBuf> {
@@ -2623,7 +2736,7 @@ impl BuildRequest {
     /// is "distributed" after building an application (configurable in the
     /// `Dioxus.toml`).
     fn internal_out_dir(&self) -> PathBuf {
-        let dir = self.target_dir.join("dx");
+        let dir = self.dx_dir();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2861,44 +2974,52 @@ impl BuildRequest {
     pub(crate) fn workspace_dependents_of(&self, crate_name: &str) -> Vec<String> {
         let krates = &self.workspace.krates;
 
-        // Find the NodeId for the target crate
-        let target_nid = krates.workspace_members().find_map(|member| {
-            if let krates::Node::Krate { id, krate, .. } = member {
+        // Find the crate id for the target crate
+        let target_id = krates.workspace_members().find_map(|member| {
+            if let krates::Node::Krate { krate, .. } = member {
                 if krate.name.replace('-', "_") == crate_name {
-                    return krates.nid_for_kid(id);
+                    return Some(krate.id.clone());
                 }
             }
             None
         });
 
-        let Some(target_nid) = target_nid else {
+        let Some(target_id) = target_id else {
             return Vec::new();
         };
 
-        // Use krates' direct_dependents to find reverse deps, filter to workspace members
-        let workspace_names: HashSet<String> = krates
-            .workspace_members()
-            .filter_map(|m| {
-                if let krates::Node::Krate { krate, .. } = m {
-                    Some(krate.name.replace('-', "_"))
-                } else {
-                    None
+        // Walk each workspace member's outgoing edges directly instead of using
+        // `direct_dependents`: that API drops the edge's dependency kind, so a
+        // dev-dependency looks like a build-order edge. That produces cycles for crates
+        // which dev-depend on a crate that depends on them — for example `gpui`
+        // dev-depends on `gpui_platform`, while `gpui_platform` depends on `gpui`.
+        let mut dependents = Vec::new();
+        for member in krates.workspace_members() {
+            let krates::Node::Krate { krate, id, .. } = member else {
+                continue;
+            };
+            let Some(nid) = krates.nid_for_kid(id) else {
+                continue;
+            };
+            let has_build_edge = krates.get_deps(nid).any(|(dep, edge)| {
+                let kind = match edge {
+                    krates::Edge::Dep { kind, .. } | krates::Edge::DepFeature { kind, .. } => kind,
+                    krates::Edge::Feature => return false,
+                };
+                if *kind == krates::DepKind::Dev {
+                    return false;
                 }
-            })
-            .collect();
-
-        krates
-            .direct_dependents(target_nid)
-            .into_iter()
-            .filter_map(|dep| {
-                let name = dep.krate.name.replace('-', "_");
-                if workspace_names.contains(&name) {
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect()
+                let dep_id = match dep {
+                    krates::Node::Krate { krate, .. } => &krate.id,
+                    krates::Node::Feature { krate_index, .. } => &krates[krate_index.index()].id,
+                };
+                dep_id == &target_id
+            });
+            if has_build_edge {
+                dependents.push(krate.name.replace('-', "_"));
+            }
+        }
+        dependents
     }
 
     /// Get the folder where Apple Widget Extensions (.appex bundles) are installed.
@@ -3078,13 +3199,6 @@ impl BuildRequest {
             .collect()
     }
 
-    fn cargo_fingerprint_dir(&self) -> PathBuf {
-        self.target_dir
-            .join(self.triple.to_string())
-            .join(&self.profile)
-            .join(".fingerprint")
-    }
-
     fn is_apple_target(&self) -> bool {
         matches!(
             self.triple.operating_system,
@@ -3131,5 +3245,65 @@ impl BuildRequest {
         }
 
         deps
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::BuildRequest;
+    use std::collections::HashSet;
+
+    /// Cargo records fingerprints in two layouts. If only the legacy one is cleared, the tip
+    /// crate stays "fresh", cargo skips the final link, dx never intercepts it, and the fat
+    /// build fails with "Missing linker args for fat link".
+    #[test]
+    fn removes_v1_and_v2_fingerprints_but_keeps_build_script_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_dir = temp.path().join("x86_64-pc-windows-msvc/rune-hot");
+
+        // legacy layout
+        let v1_tip = profile_dir.join(".fingerprint/app-1234abcd");
+        let v1_other = profile_dir.join(".fingerprint/other-5678ef90");
+        // A hyphenated package, the case that `rsplit_once('-')` used to get wrong.
+        let v1_hyphen_pkg = profile_dir.join(".fingerprint/my-dep-9f8e7d6c");
+        std::fs::create_dir_all(&v1_tip).unwrap();
+        std::fs::create_dir_all(&v1_other).unwrap();
+        std::fs::create_dir_all(&v1_hyphen_pkg).unwrap();
+
+        // newer build-dir layout: a bin unit (no `run`) and a build-script unit (has `run`)
+        let v2_bin = profile_dir.join("build/app/a082cdc11624f007/fingerprint");
+        let v2_script_unit = profile_dir.join("build/app/26e52b3aafdefb69");
+        let v2_script_fp = v2_script_unit.join("fingerprint");
+        let v2_dep = profile_dir.join("build/my-dep/03f4cc9e60f625c7/fingerprint");
+        std::fs::create_dir_all(&v2_bin).unwrap();
+        std::fs::create_dir_all(&v2_script_fp).unwrap();
+        std::fs::create_dir_all(v2_script_unit.join("run")).unwrap();
+        std::fs::create_dir_all(&v2_dep).unwrap();
+
+        let bust = HashSet::from([
+            "app".to_string(),
+            "my_dep".to_string(),
+            "my-dep".to_string(),
+        ]);
+        BuildRequest::remove_cargo_fingerprints(&profile_dir, &bust);
+
+        assert!(!v1_tip.exists(), "legacy tip fingerprint should be removed");
+        assert!(v1_other.exists(), "unrelated fingerprint should survive");
+        assert!(
+            !v1_hyphen_pkg.exists(),
+            "legacy fingerprint of a hyphenated package should be removed"
+        );
+        assert!(
+            !v2_bin.exists(),
+            "build-dir bin fingerprint should be removed"
+        );
+        assert!(
+            v2_script_fp.exists(),
+            "build-script run unit should survive"
+        );
+        assert!(
+            !v2_dep.exists(),
+            "hyphenated dependency fingerprint should be removed"
+        );
     }
 }
