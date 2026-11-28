@@ -109,20 +109,30 @@ impl Workspace {
             Ok((res, target_dir, build_dir)) as Result<(Krates, PathBuf, PathBuf), krates::Error>
         });
 
+        // Cargo's first metadata call resolves the whole dependency graph, and how long that
+        // takes is not a property of this program: a git dependency, a cold registry index or
+        // a large graph can put it in the minutes. It used to give up after 100 ticks, which a
+        // 334-package app with no lock file reached on a normal machine, and the failure looked
+        // like a network problem. Wait instead of failing: the call cannot hang silently --
+        // cargo holds a lock file and reports its own errors -- so the useful thing this can do
+        // is say it is still working.
         let spin_future = async move {
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-            eprintln!("{GLOW_STYLE}warning{GLOW_STYLE:#}: Waiting for cargo-metadata...");
-            tokio::time::sleep(Duration::from_millis(2000)).await;
-            for x in 1..=100 {
-                tokio::time::sleep(Duration::from_millis(2000)).await;
-                eprintln!("{GLOW_STYLE}warning{GLOW_STYLE:#}: (Try {x}) Taking a while...");
-
-                if x % 10 == 0 {
-                    eprintln!("{GLOW_STYLE}warning{GLOW_STYLE:#}: maybe check your network connection or build lock?");
+            tokio::time::sleep(Duration::from_millis(5000)).await;
+            eprintln!("{GLOW_STYLE}note{GLOW_STYLE:#}: waiting for cargo-metadata (first run resolves the dependency graph)...");
+            tokio::time::sleep(Duration::from_millis(5000)).await;
+            let mut x = 0u32;
+            loop {
+                tokio::time::sleep(Duration::from_millis(5000)).await;
+                x += 1;
+                if x % 6 == 0 {
+                    eprintln!(
+                        "{GLOW_STYLE}note{GLOW_STYLE:#}: still resolving after {x}0s; a cold graph with git dependencies can take minutes, and later runs reuse Cargo.lock"
+                    );
                 }
             }
         };
 
+        // The progress reporter never resolves, so this waits for cargo however long it takes.
         let (krates, target_dir, build_dir) = tokio::select! {
             f = krates_future => {
                 let res = f?;
@@ -131,7 +141,7 @@ impl Workspace {
                 }
                 res?
             },
-            _ = spin_future => bail!("cargo metadata took too long to respond, try again with --offline"),
+            _ = spin_future => unreachable!("the progress reporter runs until the call returns"),
         };
 
         let settings = CliSettings::global_or_default();
