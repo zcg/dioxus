@@ -830,33 +830,9 @@ impl BuildRequest {
         let link_start = SystemTime::now();
         ctx.status_starting_fat_link();
 
-        // The captured link args name the object files of the build that produced them. Cargo
-        // deletes a previous unit's `out` directory when it rebuilds that unit, so a capture that
-        // was not refreshed points at files that are gone. Linking then fails inside the linker
-        // with one line per missing object, which buries the real cause. Check up front and say
-        // what happened.
-        {
-            let missing: Vec<&str> = set
-                .link_args
-                .iter()
-                .filter(|arg| arg.ends_with(".o"))
-                .filter(|arg| !Path::new(arg.as_str()).exists())
-                .map(|arg| arg.as_str())
-                .collect();
-            if !missing.is_empty() {
-                let sample = missing
-                    .iter()
-                    .take(3)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join("
-  ");
-                bail!("Captured link args reference {} object file(s) that no longer exist, so this capture is stale.
-  {}
-
-This usually means the previous build was replaced while it was still writing. Press `r` again (or restart `dx serve`) to rebuild from a clean capture.", missing.len(), sample);
-            }
-        }
+        // Note: the captured link args name object files that dx itself materialises during the
+        // link, so their absence on disk here says nothing about the capture's freshness. An
+        // earlier version of this code checked for them and rejected a perfectly good capture.
 
         // Filter out the rlib files from the arguments
         let rlibs = set
