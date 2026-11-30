@@ -1254,7 +1254,8 @@ impl BuildRequest {
 
         // Always bust the tip crate. Use the *package* name: it can differ from the bin target
         // name (`package "browser"` with `[[bin]] name = "blitz"`), and fingerprints are keyed by
-        // package.
+        // package. `remove_cargo_fingerprints` normalizes hyphens, so the underscore form
+        // finds a hyphenated package's directory too.
         let mut bust = HashSet::new();
         bust.insert(self.tip_package_name());
 
@@ -1295,40 +1296,34 @@ impl BuildRequest {
     ///
     /// In the newer layout a unit with a sibling `run` directory is a build-script
     /// execution unit; those are preserved so build scripts are not re-run.
+    ///
+    /// Package names in `bust` are underscore-normalized crate names (`my_dep`), while both
+    /// layouts spell the directory as published (`my-dep`). The directory name is normalized
+    /// before the lookup, so one comparison covers every spelling.
     fn remove_cargo_fingerprints(profile_dir: &Path, bust: &HashSet<String>) {
-        let fingerprint_dir = profile_dir.join(".fingerprint");
-        for entry in std::fs::read_dir(&fingerprint_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if let Some(fname) = entry.file_name().to_str() {
-                // Directory names are `<package>-<hash>`. The package name may itself contain
-                // hyphens (`my-dep-1a2b3c`), so peel the trailing hash segment instead of
-                // splitting on the first hyphen.
-                let package = fname.rsplit_once('-').map(|(name, _hash)| name);
-                let matched = package.is_some_and(|name| {
-                    bust.contains(name) || bust.contains(&name.replace('-', "_"))
-                });
-                if matched {
+        let read_dir = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let busted = |name: &str| bust.contains(&name.replace('-', "_"));
+
+        // legacy: `<package>-<hash>`. The package name may itself contain hyphens
+        // (`my-dep-1a2b3c`), so peel the trailing hash segment instead of splitting on the
+        // first hyphen.
+        for entry in read_dir(profile_dir.join(".fingerprint")) {
+            let fname = entry.file_name();
+            if let Some((name, _)) = fname.to_str().and_then(|f| f.rsplit_once('-')) {
+                if busted(name) {
                     _ = std::fs::remove_dir_all(entry.path());
                 }
             }
         }
 
-        let build_dir = profile_dir.join("build");
-        for pkg in bust {
-            // The build-dir layout uses the package name as published, which can differ
-            // from the normalized (underscore) crate name in `bust`.
-            for dir_name in [pkg.as_str(), &pkg.replace('-', "_")] {
-                let pkg_dir = build_dir.join(dir_name);
-                for unit in std::fs::read_dir(&pkg_dir).into_iter().flatten().flatten() {
+        for entry in read_dir(profile_dir.join("build")) {
+            if entry.file_name().to_str().is_some_and(busted) {
+                for unit in read_dir(entry.path()) {
                     let unit_path = unit.path();
                     // A unit with a sibling `run` directory is a build-script execution
                     // unit; keep it so build scripts are not re-run.
                     if !unit_path.join("run").exists() {
-                        let fp = unit_path.join("fingerprint");
-                        _ = std::fs::remove_dir_all(fp);
+                        _ = std::fs::remove_dir_all(unit_path.join("fingerprint"));
                     }
                 }
             }
@@ -3304,6 +3299,46 @@ mod fingerprint_tests {
         assert!(
             !v2_dep.exists(),
             "hyphenated dependency fingerprint should be removed"
+        );
+    }
+
+    /// Both cargo layouts, hyphenated package names from their normalized form alone (what
+    /// `bust_fingerprint` inserts), build-script units kept, unrelated packages untouched.
+    /// Mirrors upstream's `removes_fingerprints_in_both_cargo_layouts` (#6137), plus the
+    /// build-script guard and the legacy layout's hyphen case.
+    #[test]
+    fn removes_fingerprints_in_both_cargo_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let paths = [
+            ".fingerprint/my-app-1111",
+            ".fingerprint/my-lib-2222",
+            ".fingerprint/other-3333",
+            "build/my-app/4444/fingerprint",
+            "build/my-app/4444/out",
+            "build/my-app/5555/fingerprint",
+            "build/my-app/5555/run",
+            "build/my-lib/6666/fingerprint",
+            "build/other/7777/fingerprint",
+        ];
+        for path in paths {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+
+        // Normalized names only, exactly as `bust_fingerprint` produces them.
+        let bust = HashSet::from(["my_app".to_string(), "my_lib".to_string()]);
+        BuildRequest::remove_cargo_fingerprints(dir, &bust);
+
+        let remaining: Vec<_> = paths.iter().copied().filter(|p| dir.join(p).exists()).collect();
+        assert_eq!(
+            remaining,
+            [
+                ".fingerprint/other-3333",
+                "build/my-app/4444/out",
+                "build/my-app/5555/fingerprint",
+                "build/my-app/5555/run",
+                "build/other/7777/fingerprint",
+            ],
         );
     }
 }
