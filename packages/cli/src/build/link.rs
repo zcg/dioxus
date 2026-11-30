@@ -930,7 +930,7 @@ impl BuildRequest {
                 // against `workspace_dir()` made *every* rlib look like a compiler rlib, so the
                 // fat archive ended up with zero objects.
                 let in_target_dir =
-                    Self::rlib_is_in_target_dir(rlib, &self.target_dir, &self.workspace_dir());
+                    Self::rlib_is_in_target_dir(rlib, &self.workspace.build_dir);
                 if !in_target_dir {
                     compiler_rlibs.push(rlib.clone());
                     tracing::trace!("Skipping rlib: {:?}", rlib);
@@ -1507,24 +1507,22 @@ impl BuildRequest {
         })
     }
 
-    /// Whether `rlib` is a Cargo build artifact rather than a compiler/sysroot rlib.
+    /// Whether `rlib` was built by cargo for this workspace (and so carries bitcode), rather
+    /// than being a toolchain rlib from the sysroot (`std`, `core`, …), which must stay out of
+    /// the fat archive.
     ///
-    /// Compiler rlibs (`std`, `core`, …) must stay out of the fat archive because they lack
-    /// bitcode, so they are recognised by *not* living under Cargo's output directory. That
-    /// directory is `target_dir`, which honours `CARGO_TARGET_DIR` / `--target-dir`; the
-    /// `<workspace>/target` fallback covers the default layout.
-    fn rlib_is_in_target_dir(rlib: &Path, target_dir: &Path, workspace_dir: &Path) -> bool {
-        if rlib.starts_with(target_dir) || rlib.starts_with(workspace_dir.join("target")) {
+    /// Cargo puts everything it builds under its build dir, which can lie outside the
+    /// workspace (`CARGO_TARGET_DIR`, `build.build-dir`); classifying by the workspace dir
+    /// dropped every dependency when the target dir was elsewhere and produced an archive with
+    /// no objects.
+    fn rlib_is_in_target_dir(rlib: &Path, build_dir: &Path) -> bool {
+        if rlib.starts_with(build_dir) {
             return true;
         }
-
-        let Ok(rlib) = dunce::canonicalize(rlib) else {
-            return false;
-        };
-        rlib.starts_with(target_dir)
-            || dunce::canonicalize(target_dir).is_ok_and(|dir| rlib.starts_with(dir))
-            || dunce::canonicalize(workspace_dir.join("target"))
-                .is_ok_and(|dir| rlib.starts_with(dir))
+        match (dunce::canonicalize(rlib), dunce::canonicalize(build_dir)) {
+            (Ok(rlib), Ok(build_dir)) => rlib.starts_with(build_dir),
+            _ => false,
+        }
     }
 
     /// Finds a codegen unit's object by file name under the profile directory.
@@ -1686,50 +1684,74 @@ mod rlib_classification_tests {
     use super::BuildRequest;
     use std::path::Path;
 
-    /// `rune-dev` builds with `CARGO_TARGET_DIR` pointing at a cache directory far away from the
-    /// sources. Every rlib then lives outside the workspace root, and classifying by
-    /// `workspace_dir()` dropped all of them, producing a fat archive with zero objects.
+    /// A build dir outside the workspace (`CARGO_TARGET_DIR`, `rune-dev`'s cache dir). Every
+    /// dependency rlib lives there; classifying by the workspace dir dropped all of them and
+    /// produced a fat archive with zero objects (DioxusLabs/dioxus#6030).
     #[test]
-    fn rlibs_under_a_custom_target_dir_are_build_artifacts() {
-        let target = Path::new("/cache/rune-dev/build-0db0d28d6c82");
-        let workspace = Path::new("/src/rune-external-hot-demo");
+    fn rlibs_under_a_build_dir_outside_the_workspace_are_build_artifacts() {
+        let build_dir = Path::new("/cache/rune-dev/build-0db0d28d6c82");
 
         assert!(BuildRequest::rlib_is_in_target_dir(
             Path::new(
                 "/cache/rune-dev/build-0db0d28d6c82/x86_64-pc-windows-msvc/rune-hot/deps/libaccesskit_consumer-27f3.rlib"
             ),
-            target,
-            workspace
+            build_dir
         ));
     }
 
     /// The default layout still works: `<workspace>/target/...`.
     #[test]
-    fn rlibs_under_the_default_target_dir_are_build_artifacts() {
-        let target = Path::new("/src/app/target");
-        let workspace = Path::new("/src/app");
+    fn rlibs_under_the_default_build_dir_are_build_artifacts() {
+        let build_dir = Path::new("/src/app/target");
 
         assert!(BuildRequest::rlib_is_in_target_dir(
             Path::new("/src/app/target/x86_64-pc-windows-msvc/debug/deps/libfoo-1a2b.rlib"),
-            target,
-            workspace
+            build_dir
         ));
     }
 
-    /// Compiler rlibs from the toolchain sysroot are NOT build artifacts and must be skipped,
-    /// otherwise they end up in the fat archive without bitcode.
+    /// `build.build-dir` moves intermediate artifacts (deps, fingerprints) away from the target
+    /// dir. The rlibs follow the build dir, not the target dir.
+    #[test]
+    fn rlibs_follow_the_build_dir_when_it_differs_from_the_target_dir() {
+        let build_dir = Path::new("/cache/build");
+
+        assert!(BuildRequest::rlib_is_in_target_dir(
+            Path::new("/cache/build/x86_64-pc-windows-msvc/debug/deps/libfoo-1a2b.rlib"),
+            build_dir
+        ));
+    }
+
+    /// Toolchain rlibs from the sysroot are NOT build artifacts and must be skipped, otherwise
+    /// they end up in the fat archive without bitcode.
     #[test]
     fn sysroot_rlibs_are_not_build_artifacts() {
-        let target = Path::new("/cache/rune-dev/build-0db0d28d6c82");
-        let workspace = Path::new("/src/rune-external-hot-demo");
+        let build_dir = Path::new("/cache/rune-dev/build-0db0d28d6c82");
 
         assert!(!BuildRequest::rlib_is_in_target_dir(
             Path::new(
                 "/rustup/toolchains/1.99.1-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-3854312d46c17a37.rlib"
             ),
-            target,
-            workspace
+            build_dir
         ));
+    }
+
+    /// A differently-cased or symlinked path must still match after canonicalization (Windows
+    /// and macOS both do this).
+    #[test]
+    fn rlibs_match_through_a_differently_cased_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("Build");
+        let rlib = build_dir.join("debug/deps/libfoo-1a2b.rlib");
+        std::fs::create_dir_all(rlib.parent().unwrap()).unwrap();
+        std::fs::write(&rlib, b"rlib").unwrap();
+
+        #[cfg(windows)]
+        let differently_cased = tmp.path().join("build");
+        #[cfg(not(windows))]
+        let differently_cased = tmp.path().join("Build");
+
+        assert!(BuildRequest::rlib_is_in_target_dir(&rlib, &differently_cased));
     }
 }
 
