@@ -203,7 +203,9 @@ impl BuildRequest {
 
         let mut dylibs = vec![];
 
-        // Tip objects from link_args are temps — safe to delete after linking.
+        // Tip objects from the recording. The ones under the profile's `out/` are temps that
+        // `remove_temp_objects` clears after linking; stashed copies under `<dx_dir>/objects/`
+        // stay, since the next fat link replays this recording.
         let temp_objects: Vec<PathBuf> = artifacts
             .workspace_rustc
             .link_args
@@ -342,9 +344,13 @@ impl BuildRequest {
 
         // Clean up temp object files (tip incremental objects + stub.o).
         // Cached dep objects in object_cache/ are NOT deleted — they persist across patches.
-        for file in &temp_objects {
-            _ = std::fs::remove_file(file);
-        }
+        // Neither are the stashed copies in `<dx_dir>/objects/`: the recording still names them,
+        // and the next fat link looks them up when `out/` no longer has the file.
+        let profile_dir = self
+            .build_dir
+            .join(self.triple.to_string())
+            .join(&self.profile);
+        Self::remove_temp_objects(temp_objects.iter().map(PathBuf::as_path), &profile_dir);
 
         // Now extract linker metadata from the fat binary (assets, plugin data)
         artifacts.assets = self
@@ -1031,7 +1037,54 @@ impl BuildRequest {
         // And then remove the rest of the rlibs
         //
         // We also need to insert the -force_load flag to force the linker to load the archive
-        let mut args: Vec<_> = set.link_args.clone();
+        // The executable sits at `<target>/<triple>/<profile>/<name>.exe`, so its parent is the
+        // directory that also holds `out/` results and `incremental/`.
+        let profile_dir = exe.parent().unwrap_or(&self.target_dir).to_path_buf();
+
+        // The recording names objects from two different moments, and each moment loses one
+        // group:
+        //
+        // - `symbols.o` exists only while rustc runs. It lives in a `rustc<random>/` scratch
+        //   directory that rustc deletes on exit, so it is gone by the time this runs. dx copies
+        //   it into `objects/` at interception time, and the recording points at that copy.
+        // - `<crate>.<cgu>.<hash>.rcgu.o` exists only after codegen, which happens after the
+        //   interception, so `stash_objects` cannot have copied it. Those files are in `out/`
+        //   and `incremental/<crate>/s-<session>/` by now, under the same file name.
+        //
+        // So: use the recorded path when it is still there, otherwise look the file up by name
+        // in the directories rustc writes to. Never drop an argument silently — a missing
+        // object means the link cannot be reproduced, and the caller should see which one.
+        let mut args: Vec<_> = set
+            .link_args
+            .iter()
+            .map(|arg| {
+                if !arg.ends_with(".o") || Path::new(arg).is_file() {
+                    return arg.clone();
+                }
+                match Self::find_object_by_name(arg, &profile_dir) {
+                    Some(found) => found.display().to_string(),
+                    None => arg.clone(),
+                }
+            })
+            .collect();
+
+        // Report every object the replay cannot find, before the linker prints 300 lines of its
+        // own. Nothing is dropped: the link fails either way, and this names the cause.
+        let unresolved: Vec<&String> = args
+            .iter()
+            .filter(|arg| arg.ends_with(".o") && !Path::new(arg.as_str()).is_file())
+            .collect();
+        if !unresolved.is_empty() {
+            bail!(
+                "Cannot replay the link of '{}': {} object file(s) recorded by the last build are gone, \
+                 and no file with the same name exists under the profile directory {:?}. \
+                 Rebuild with `r` after deleting `{}/`.",
+                self.tip_crate_name(),
+                unresolved.len(),
+                profile_dir,
+                self.dx_dir().display()
+            );
+        }
         if let Some(last_object) = args.iter().rposition(|arg| arg.ends_with(".o")) {
             if archive_has_contents {
                 match self.linker_flavor() {
@@ -1222,10 +1275,10 @@ impl BuildRequest {
             tracing::trace!("Output from fat linking: {}", out.trim());
         }
 
-        // Clean up the temps manually
-        for f in args.iter().filter(|arg| arg.ends_with(".rcgu.o")) {
-            _ = std::fs::remove_file(f);
-        }
+        // Clean up the temps manually: the objects rustc handed the linker under the profile's
+        // `out/`, which the next cargo build regenerates. Stashed copies under `<dx_dir>/objects/`
+        // stay: the recording still names them, and the next fat or thin link replays it.
+        Self::remove_temp_objects(set.link_args.iter().map(Path::new), &profile_dir);
 
         // Cache the rlibs list
         _ = std::fs::write(
@@ -1460,10 +1513,6 @@ impl BuildRequest {
     /// bitcode, so they are recognised by *not* living under Cargo's output directory. That
     /// directory is `target_dir`, which honours `CARGO_TARGET_DIR` / `--target-dir`; the
     /// `<workspace>/target` fallback covers the default layout.
-    ///
-    /// Paths are compared as given first, then again after canonicalization: a symlinked or
-    /// differently-cased target dir (both common on Windows and macOS) would otherwise make
-    /// every cargo-built rlib look like a sysroot rlib.
     fn rlib_is_in_target_dir(rlib: &Path, target_dir: &Path, workspace_dir: &Path) -> bool {
         if rlib.starts_with(target_dir) || rlib.starts_with(workspace_dir.join("target")) {
             return true;
@@ -1476,6 +1525,58 @@ impl BuildRequest {
             || dunce::canonicalize(target_dir).is_ok_and(|dir| rlib.starts_with(dir))
             || dunce::canonicalize(workspace_dir.join("target"))
                 .is_ok_and(|dir| rlib.starts_with(dir))
+    }
+
+    /// Finds a codegen unit's object by file name under the profile directory.
+    ///
+    /// rustc writes the same `<crate>.<cgu>.<hash>.rcgu.o` name to `build/<crate>/<hash>/out/`
+    /// and to `incremental/<crate>-<hash>/s-<session>/<cgu>.o`; the incremental copy drops the
+    /// crate and hash prefixes, so the codegen-unit id alone identifies it.
+    fn find_object_by_name(recorded: &str, profile_dir: &Path) -> Option<PathBuf> {
+        let file_name = Path::new(recorded).file_name()?.to_str()?;
+        let cgu = file_name.split('.').nth(1)?;
+
+        let mut roots = vec![profile_dir.join("build"), profile_dir.join("incremental")];
+        while let Some(root) = roots.pop() {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    roots.push(path);
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name == file_name || name == format!("{cgu}.o") {
+                    return Some(path);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Removes the `.rcgu.o` object files a link replayed from under `profile_dir`.
+    ///
+    /// Those are the copies rustc kept under the profile's `out/` with `-Csave-temps`; the next
+    /// cargo build regenerates them. A recording can also name a file elsewhere, and those are
+    /// left alone on purpose: `LinkAction::stash_objects` copies each object next to the
+    /// recording under `<dx_dir>/objects/` precisely so it outlives rustc's scratch files. A
+    /// later fat or thin link replays the same recording, so deleting a stashed copy turns every
+    /// later rebuild into "object file(s) recorded by the last build are gone" until the target
+    /// dir is wiped.
+    fn remove_temp_objects<'a>(paths: impl IntoIterator<Item = &'a Path>, profile_dir: &Path) {
+        for path in paths {
+            let is_rcgu_object = path
+                .to_str()
+                .is_some_and(|p| p.ends_with(".rcgu.o"));
+            if is_rcgu_object && path.starts_with(profile_dir) {
+                _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     /// A folder name unique to this workspace, used for dx's intermediate files when the target
@@ -1629,6 +1730,56 @@ mod rlib_classification_tests {
             target,
             workspace
         ));
+    }
+}
+
+#[cfg(test)]
+mod temp_object_cleanup_tests {
+    use super::BuildRequest;
+    use std::path::{Path, PathBuf};
+
+    fn make(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"obj").unwrap();
+        path.to_path_buf()
+    }
+
+    /// The recording names stashed copies under `<dx_dir>/objects/`; those must survive the
+    /// cleanup that follows a fat or thin link, or every later rebuild that replays the
+    /// recording fails with "object file(s) recorded by the last build are gone".
+    #[test]
+    fn keeps_stashed_objects_under_the_dx_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_dir = temp.path().join("target/x86_64-pc-windows-msvc/rune-hot");
+        let out_dir = profile_dir.join("build/app/1234abcd/out");
+        let stash_dir = temp.path().join("target/dx/external-0123456789ab/objects");
+
+        let out_obj = make(&out_dir.join("app.cgu1.hash.rcgu.o"));
+        let stashed = make(&stash_dir.join("app.cgu2.hash.rcgu.o"));
+        let symbols = make(&stash_dir.join("symbols.o"));
+
+        BuildRequest::remove_temp_objects(
+            [&out_obj, &stashed, &symbols].map(PathBuf::as_path),
+            &profile_dir,
+        );
+
+        assert!(!out_obj.exists(), "rustc's copy under the profile is a temp");
+        assert!(stashed.exists(), "a stashed copy must survive the cleanup");
+        assert!(symbols.exists(), "a stashed symbols.o must survive the cleanup");
+    }
+
+    /// Only objects are temps. Anything else the recording names (an `rlib`, a `.lib`) stays.
+    #[test]
+    fn leaves_non_objects_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile_dir = temp.path().join("target/x86_64-pc-windows-msvc/rune-hot");
+        let rlib = make(&profile_dir.join("build/app/1234abcd/out/libapp.rlib"));
+        let lib = make(&profile_dir.join("debug/web/.winres/resource.lib"));
+
+        BuildRequest::remove_temp_objects([&rlib, &lib].map(PathBuf::as_path), &profile_dir);
+
+        assert!(rlib.exists());
+        assert!(lib.exists());
     }
 }
 

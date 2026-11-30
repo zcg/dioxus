@@ -2695,13 +2695,13 @@ impl BuildRequest {
     /// Stderr captured from the linker during the last build. Written by the linker
     /// interception in `rustcwrapper` and read back to surface warnings/errors to the user.
     fn link_err_file(&self) -> PathBuf {
-        self.session_cache_dir().join("link_err.txt")
+        self.dx_dir().join("link_err.txt")
     }
 
     /// The linker arguments captured from the tip crate's final link invocation.
     /// Used to replay the link step during thin (hotpatch) builds.
     fn link_args_file(&self) -> PathBuf {
-        self.session_cache_dir().join("link_args.json")
+        self.dx_dir().join("link_args.json")
     }
 
     /// A response file for MSVC's `link.exe`. Windows command lines have a ~32k character

@@ -1,7 +1,7 @@
 use crate::Result;
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{borrow::Cow, ffi::OsString, path::Path, path::PathBuf, process::ExitCode};
 use target_lexicon::Triple;
 
 /// `dx` can act as a linker in a few scenarios. Note that we don't *actually* implement the linker logic,
@@ -124,6 +124,92 @@ impl LinkAction {
         ExitCode::SUCCESS
     }
 
+    /// Copies every object this link invocation names into `<link args dir>/objects/` and
+    /// rewrites the recorded path to the copy.
+    ///
+    /// Only files that would not survive the process are copied: anything already living next
+    /// to the recording is kept as-is, which keeps repeated builds cheap because the copies
+    /// from an earlier run are still valid.
+    fn stash_objects(&self, args: Vec<String>) -> Vec<String> {
+        let Some(dir) = self.link_args_file.parent() else {
+            return args;
+        };
+        let stash = dir.join("objects");
+        if std::fs::create_dir_all(&stash).is_err() {
+            return args;
+        }
+
+        // This directory accumulates the objects of every interception, which is what makes a
+        // recording survive: the wrapper runs once per link, and a later link of the same crate
+        // records a fresh set of objects while the ones an earlier recording still names have
+        // to stay on disk. Clearing the directory here would delete exactly those. Copying over
+        // a name that is already present is idempotent and cheap, because a codegen unit's file
+        // name carries a hash of its own contents. `prune_stash` bounds the growth.
+        args.into_iter()
+            .map(|arg| {
+                if !(arg.ends_with(".rcgu.o") || arg.ends_with("symbols.o")) {
+                    return arg;
+                }
+
+                let source = Path::new(&arg);
+                let (Some(name), true) = (source.file_name(), source.is_file()) else {
+                    return arg;
+                };
+                if source.parent() == Some(stash.as_path()) {
+                    return arg;
+                }
+                let target = stash.join(name);
+                // `fs::copy` on Windows fails with a sharing violation while another process
+                // (antivirus, an indexer) still holds the file rustc just closed. The copy is
+                // what makes the recording replayable, so give it a moment instead of leaving a
+                // path into `out/` that the next fat link may no longer find.
+                let mut copied = std::fs::copy(source, &target);
+                if copied.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    copied = std::fs::copy(source, &target);
+                }
+                if let Err(err) = copied {
+                    tracing::warn!(
+                        "Could not stash {} next to the link recording ({}); the replay will \
+                         look for it under the profile directory instead",
+                        source.display(),
+                        err
+                    );
+                    return arg;
+                }
+                target.display().to_string()
+            })
+            .collect()
+    }
+
+    /// Drops stashed objects no recent recording can still name.
+    ///
+    /// `stash_objects` never deletes, so the directory grows by one generation of codegen units
+    /// per build. `link_args.json` is rewritten on every fat build, so only the newest
+    /// generation is ever replayed; anything older than a day is dead weight.
+    fn prune_stash(&self) {
+        let Some(dir) = self.link_args_file.parent() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir.join("objects")) else {
+            return;
+        };
+        let Some(cutoff) = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+        else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < cutoff);
+            if stale {
+                _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Write the incoming linker args to a file
     ///
     /// The file will be given by the dx-magic-link-arg env var itself, so we use
@@ -136,12 +222,33 @@ impl LinkAction {
 
         let mut args = get_actual_linker_args_excluding_program_name(args);
 
+        // Fat/Thin builds run this wrapper with `linker: None`, so nothing is linked here:
+        // the arguments are recorded and a placeholder executable is written, and the real
+        // link happens later from the recorded arguments. Some of those arguments point at
+        // files that do not outlive this process -- rustc's `symbols.o` lives in a
+        // `rustc<random>/` scratch directory it removes on exit, and a codegen unit's object
+        // in `incremental/<crate>/s-<session>/` is recycled once that session stops being
+        // current. Replaying the recording then fails with
+        // `rust-lld: error: could not open '...rcgu.o': no such file or directory`.
+        //
+        // Copying the objects next to the recording gives the two the same lifetime, so the
+        // replay always has every input it recorded. Names are preserved: a codegen unit's
+        // object is `<crate>.<cgu>.<hash>.rcgu.o`, so the file name alone is unique, and
+        // `run_fat_link` looks the copies up by that name.
+        if self.linker.is_none() {
+            args = self.stash_objects(args);
+        }
+
         if self.triple.environment == target_lexicon::Environment::Android {
             args.retain(|arg| !arg.ends_with(".lib"));
         }
 
         // Write the linker args to a file for the main process to read
         // todo: we might need to encode these as escaped shell words in case newlines are passed
+        if self.linker.is_none() {
+            self.prune_stash();
+        }
+
         std::fs::write(&self.link_args_file, args.join("\n"))?;
 
         // If there's a linker specified, we use that. Otherwise, we write a dummy object file to satisfy
