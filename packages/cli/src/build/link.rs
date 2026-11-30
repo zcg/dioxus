@@ -1093,6 +1093,20 @@ impl BuildRequest {
 
                 // Export `main` so subsecond can use it for a reference point
                 args.push("/EXPORT:main".to_string());
+
+                // Drop sections nothing references.
+                //
+                // The fat link passes `/WHOLEARCHIVE` so that every codegen unit of the fat
+                // archive reaches the final binary, and dx compiles with `-Clink-dead-code`,
+                // which stops rustc from passing `/OPT:REF` itself. Together that keeps every
+                // `#[used]` extern, and the `windows` crate gives one to each `link!`d function
+                // of an enabled feature. Enabling `Win32_Media_MediaFoundation` alone therefore
+                // hard-imports `opmxbox.dll` (Xbox OPM) and `Win32_UI_WindowsAndMessaging`
+                // imports `mrmsupport.dll` (Dell's resource indexer). A normal Windows install
+                // has neither, so the process dies at load time with 0xC0000135 before any Rust
+                // code runs. `/OPT:REF` discards exactly the sections nothing references, which
+                // is what keeps them out of the import table while leaving live code untouched.
+                args.push("/OPT:REF".to_string());
             }
             LinkerFlavor::WasmLld | LinkerFlavor::Unsupported => {}
         }
